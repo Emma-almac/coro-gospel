@@ -1,0 +1,23 @@
+name: Compilar VST3 e instalador para Windows
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release --parallel
+      - name: Instalar Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Crear instalador
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CoroGospelSetup.iss'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoroGospel-Setup
+          path: installer/Output/CoroGospel-Setup-0.1.0.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoroGospel-VST3-Windows
+          path: build/CoroGospel_artefacts/Release/VST3
+          if-no-files-found: error
