@@ -1,8 +1,5 @@
 name: Compilar VST3 e instalador para Windows
 on: [push, workflow_dispatch]
-concurrency:
-  group: windows-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   windows:
     runs-on: windows-2022
