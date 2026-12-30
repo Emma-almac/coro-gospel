@@ -1,7 +1,6 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "ChoirEngine.h"
 
-struct Audio { juce::AudioBuffer<float> buffer; double rate = 48000; };
 static constexpr double kRate = 48000.0;     // todo se procesa a 48 kHz
 static const char* const kLevelIds[] = { "volS", "volA", "volT", "volB" };
 static const char* const kMuteIds[]  = { "muteS", "muteA", "muteT", "muteB" };
@@ -10,6 +9,8 @@ static juce::String sectionName(int s)
     static const char* const n[] = { "Soprano", "Alto", "Tenor", "Bar\xc3\xadtono" };
     return juce::String::fromUTF8(n[s]);
 }
+
+static const char* const kStemFiles[] = { "Soprano", "Alto", "Tenor", "Baritono", "Voz original" };
 
 class ChoirProcessor : public juce::AudioProcessor, private juce::Thread
 {
@@ -35,8 +36,12 @@ public:
         l.add(std::make_unique<AudioParameterInt>(id("voices"), "Voces por seccion", 1, 8, 4));
         auto pct = [&](const char* i, const String& n, float def, float top = 1.f) {
             l.add(std::make_unique<AudioParameterFloat>(id(i), n, NormalisableRange<float>(0.f, top, 0.01f), def)); };
+        l.add(std::make_unique<AudioParameterChoice>(id("amb"), "Ambiente",
+              StringArray{"Cercano","Sala brillante","Sala oscura"}, 1));
+        l.add(std::make_unique<AudioParameterFloat>(id("bright"), "Brillo", NormalisableRange<float>(0.f, 8.f, 0.1f), 2.f, "dB"));
+        l.add(std::make_unique<AudioParameterFloat>(id("lowcut"), "Corte graves", NormalisableRange<float>(20.f, 400.f, 1.f, 0.6f), 90.f, "Hz"));
         pct("human", "Humanizar", 0.5f); pct("width", "Amplitud", 0.8f);
-        pct("room", "Iglesia", 0.3f);    pct("lead", "Voz original", 0.f);
+        pct("room", "Reverb", 0.3f);    pct("lead", "Voz original", 0.f);
         for (int s = 0; s < choir::NumSections; ++s) {
             pct(kLevelIds[s], "Volumen " + sectionName(s), 1.f, 1.25f);
             l.add(std::make_unique<AudioParameterBool>(id(kMuteIds[s]), "Mute " + sectionName(s), false));
@@ -73,7 +78,7 @@ public:
             if (lag > 0 && lag < outN) { dst.erase(dst.begin(), dst.begin() + lag); dst.resize(size_t(outN), 0.f); }
         }
         names[slot + 1] = file.getFileName();
-        setResult(nullptr, {});
+        setResult(nullptr, {}, {}, 0);
         return true;
     }
     void clearTake(int s) { if (!isThreadRunning()) { sections[s].take.clear(); names[s + 1].clear(); } }
@@ -155,6 +160,7 @@ public:
         settings.harmony = v("harm") < 0.5f; settings.voices = int(v("voices"));
         settings.humanize = v("human"); settings.width = v("width");
         settings.room = v("room"); settings.leadLevel = v("lead");
+        settings.ambience = int(v("amb")); settings.brightDb = v("bright"); settings.lowCutHz = v("lowcut");
         for (int s = 0; s < choir::NumSections; ++s)
             sections[s].level = v(kMuteIds[s]) > 0.5f ? 0.f : v(kLevelIds[s]);
         progress = 0.0; failed = false;
@@ -164,15 +170,18 @@ public:
     bool busy() const { return isThreadRunning(); }
     double getProgress() const { return progress.load(); }
     bool renderFailed() const { return failed.load(); }
-    juce::File exported() const { const juce::ScopedLock l(fileLock); return exportFile; }
+    juce::File mixFile() const { const juce::ScopedLock l(fileLock); return mixPath; }
+    juce::StringArray stemPaths() const { const juce::ScopedLock l(fileLock); return stems; }
+    bool hasStem(int s) const { return (stemMask.load() >> s) & 1; }
 
-    void togglePlay()
+    // source: 0 = mezcla, 1..4 = sección. Pulsar de nuevo la misma fuente la detiene.
+    void togglePlay(int source)
     {
         const juce::SpinLock::ScopedLockType l(lock);
         if (result == nullptr) return;
-        playPos = 0; playing = !playing;
+        playPos = 0; playing = playing.load() == source ? -1 : source;
     }
-    bool isPlaying() const { return playing.load(); }
+    int playingSource() const { return playing.load(); }
 
     // ----- audio -----
     void prepareToPlay(double sr, int) override { hostRate = sr; }
@@ -187,17 +196,18 @@ public:
         captureMidi(midi, out.getNumSamples());
         midi.clear();
         // El audio del canal pasa intacto; la vista previa se suma encima.
-        if (!playing) return;
+        const int source = playing.load();
+        if (source < 0) return;
         const juce::SpinLock::ScopedTryLockType l(lock);
         if (!l.isLocked() || result == nullptr) return;
-        const auto& src = result->buffer;
-        const double step = result->rate / hostRate;
+        const auto& src = source == 0 ? result->mix : result->stem[source - 1];
+        const double step = kRate / hostRate;
         for (int i = 0; i < out.getNumSamples(); ++i) {
             const int k = int(playPos);
-            if (k + 1 >= src.getNumSamples()) { playing = false; break; }
+            if (size_t(k) + 1 >= src.left.size()) { playing = -1; break; }
             const float fr = float(playPos - k);
             for (int c = 0; c < out.getNumChannels(); ++c) {
-                const float* s = src.getReadPointer(juce::jmin(c, 1));
+                const float* s = (c == 0 ? src.left : src.right).data();
                 out.addSample(c, i, s[k] + fr * (s[k+1] - s[k]));
             }
             playPos += step;
@@ -276,49 +286,57 @@ private:
 
     void run() override
     {
-        auto s = choir::render(lead, sections, kRate, settings,
-            [this](float p) { progress = p; return !threadShouldExit(); });
-        if (s.left.empty()) { failed = !threadShouldExit(); return; }
-        auto a = std::make_unique<Audio>();
-        const int n = int(s.left.size());
-        a->rate = kRate; a->buffer.setSize(2, n);
-        a->buffer.copyFrom(0, 0, s.left.data(), n); a->buffer.copyFrom(1, 0, s.right.data(), n);
+        auto made = std::make_unique<choir::Choir>(choir::render(lead, sections, kRate, settings,
+            [this](float p) { progress = p * 0.95f; return !threadShouldExit(); }));
+        if (made->mix.left.empty()) { failed = !threadShouldExit(); return; }
 
-        // Cada coro queda en un WAV nuevo en Documentos/Coro Gospel
-        auto dir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Coro Gospel");
-        dir.createDirectory();
+        // Cada coro queda en su propia carpeta: Documentos/Coro Gospel/<toma> - coro
+        auto root = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Coro Gospel");
+        root.createDirectory();
         juce::String base = "secciones";
         if (names[0].isNotEmpty()) base = names[0].upToLastOccurrenceOf(".", false, false);
-        auto f = dir.getNonexistentChildFile(base + " - coro", ".wav");
-        bool written = false;
-        {
-            std::unique_ptr<juce::OutputStream> stream(f.createOutputStream());
-            if (stream != nullptr) {
-                juce::WavAudioFormat wav;
-                auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions{}
-                    .withSampleRate(kRate).withNumChannels(2).withBitsPerSample(24));
-                if (writer != nullptr) written = writer->writeFromAudioSampleBuffer(a->buffer, 0, n);
-            }
+        auto dir = root.getNonexistentChildFile(base + " - coro", "");
+        bool ok = dir.createDirectory().wasOk();
+        const auto mixTo = dir.getChildFile("Mezcla.wav");
+        ok = ok && writeWav(mixTo, made->mix);
+        juce::StringArray written; int mask = 0;
+        for (int t = 0; ok && t <= choir::NumSections; ++t) {
+            if (made->stem[t].left.empty()) continue;
+            const auto f = dir.getChildFile(juce::String(kStemFiles[t]) + ".wav");
+            ok = writeWav(f, made->stem[t]);
+            if (ok) { written.add(f.getFullPathName()); mask |= 1 << t; }
         }
-        failed = !written;
-        setResult(std::move(a), written ? f : juce::File());
+        failed = !ok;
+        setResult(std::move(made), ok ? mixTo : juce::File(), written, mask);
         progress = 1.0;
     }
-    void setResult(std::unique_ptr<Audio> a, const juce::File& f)
+    static bool writeWav(const juce::File& f, const choir::Stereo& a)
     {
-        { const juce::SpinLock::ScopedLockType l(lock); playing = false; playPos = 0; result.swap(a); }
-        const juce::ScopedLock l(fileLock); exportFile = f;
+        std::unique_ptr<juce::OutputStream> stream(f.createOutputStream());
+        if (stream == nullptr) return false;
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions{}
+            .withSampleRate(kRate).withNumChannels(2).withBitsPerSample(24));
+        const float* const ch[] = { a.left.data(), a.right.data() };
+        return writer != nullptr && writer->writeFromFloatArrays(ch, 2, int(a.left.size()));
+    }
+    void setResult(std::unique_ptr<choir::Choir> a, const juce::File& mix, const juce::StringArray& paths, int mask)
+    {
+        { const juce::SpinLock::ScopedLockType l(lock); playing = -1; playPos = 0; result.swap(a); }
+        stemMask = mask;
+        const juce::ScopedLock l(fileLock); mixPath = mix; stems = paths;
     }   // el audio anterior se libera aquí, fuera del candado
 
     std::vector<float> lead;
     choir::SectionInput sections[choir::NumSections];
     juce::String names[choir::NumSections + 1];
     std::atomic<double> hostRate { 44100.0 };
-    juce::File exportFile;
+    juce::File mixPath; juce::StringArray stems;
     choir::Settings settings;
-    std::unique_ptr<Audio> result;
+    std::unique_ptr<choir::Choir> result;
     juce::SpinLock lock; juce::CriticalSection fileLock;
-    std::atomic<bool> playing { false }, failed { false };
+    std::atomic<bool> failed { false };
+    std::atomic<int> playing { -1 }, stemMask { 0 };
     std::atomic<double> progress { 0.0 }, recordedSeconds { 0.0 };
     double playPos = 0;
     std::vector<Event> events; std::atomic<int> eventCount { 0 }, recState { Idle };
@@ -337,24 +355,24 @@ class ChoirEditor : public juce::AudioProcessorEditor, public juce::FileDragAndD
             if (!started && e.getDistanceFromDragStart() > 6) { started = true; if (onDrag) onDrag(); } }
     };
     struct Row {
-        juce::Label name, source; juce::Slider level;
-        juce::TextButton load { "Cargar toma" }, clear { "X" }, mute { "Mute" };
+        DragBox name; juce::Label source; juce::Slider level;
+        juce::TextButton load { "Cargar toma" }, clear { "X" }, mute { "Mute" }, play;
         std::unique_ptr<APVTS::SliderAttachment> levelAtt; std::unique_ptr<APVTS::ButtonAttachment> muteAtt;
     };
 public:
     explicit ChoirEditor(ChoirProcessor& p) : AudioProcessorEditor(p), proc(p), bar(barValue)
     {
         const juce::Colour gold(0xffd8a84e);
-        const char* const ids[] = {"key","mode","harm"}; const char* const labels[] = {"Tonalidad","Modo","Arreglo"};
-        for (int i = 0; i < 3; ++i) {
+        const char* const ids[] = {"key","mode","harm","amb"}; const char* const labels[] = {"Tonalidad","Modo","Arreglo","Ambiente"};
+        for (int i = 0; i < 4; ++i) {
             auto* c = dynamic_cast<juce::AudioParameterChoice*>(proc.params.getParameter(ids[i]));
             combos[i].addItemList(c->choices, 1); addAndMakeVisible(combos[i]);
             comboAtt[i] = std::make_unique<APVTS::ComboBoxAttachment>(proc.params, ids[i], combos[i]);
             comboLabels[i].setText(labels[i], juce::dontSendNotification); addAndMakeVisible(comboLabels[i]);
         }
-        const char* const sids[] = {"voices","human","width","room","lead"};
-        const juce::String snames[] = { juce::String::fromUTF8("Voces x secci\xc3\xb3n"), "Humanizar","Amplitud","Iglesia","Voz original"};
-        for (int i = 0; i < 5; ++i) {
+        const char* const sids[] = {"voices","human","width","room","bright","lowcut","lead"};
+        const juce::String snames[] = { juce::String::fromUTF8("Voces x secci\xc3\xb3n"), "Humanizar","Amplitud","Reverb","Brillo","Corte graves","Voz original"};
+        for (int i = 0; i < kKnobs; ++i) {
             knobs[i].setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
             knobs[i].setTextBoxStyle(juce::Slider::TextBoxBelow, false, 70, 18);
             knobs[i].setColour(juce::Slider::rotarySliderFillColourId, gold); addAndMakeVisible(knobs[i]);
@@ -374,8 +392,11 @@ public:
             r.levelAtt = std::make_unique<APVTS::SliderAttachment>(proc.params, kLevelIds[s], r.level);
             r.muteAtt = std::make_unique<APVTS::ButtonAttachment>(proc.params, kMuteIds[s], r.mute);
             r.load.onClick = [this, s] { choose(s); };
+            r.play.onClick = [this, s] { proc.togglePlay(s + 1); };
+            r.name.onDrag = [this, s] { if (proc.hasStem(s)) for (auto& f : proc.stemPaths())
+                if (juce::File(f).getFileNameWithoutExtension() == kStemFiles[s]) performExternalDragDropOfFiles({ f }, false, this); };
             r.clear.onClick = [this, s] { proc.clearTake(s); };
-            for (juce::Component* c : std::initializer_list<juce::Component*>{ &r.name, &r.source, &r.level, &r.load, &r.clear, &r.mute })
+            for (juce::Component* c : std::initializer_list<juce::Component*>{ &r.name, &r.source, &r.level, &r.load, &r.clear, &r.mute, &r.play })
                 addAndMakeVisible(c);
         }
         for (auto* b : { &loadBtn, &createBtn, &playBtn, &midiBtn, &recBtn, &midiClearBtn }) addAndMakeVisible(*b);
@@ -387,14 +408,15 @@ public:
         createBtn.setColour(juce::TextButton::buttonColourId, gold);
         createBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
         createBtn.onClick = [this] { setStatus(proc.createChoir() ? "Creando coro..." : "Primero carga una toma."); };
-        playBtn.onClick = [this] { proc.togglePlay(); };
-        addAndMakeVisible(bar); addAndMakeVisible(status); addAndMakeVisible(dragBox);
+        playBtn.onClick = [this] { proc.togglePlay(0); };
+        addAndMakeVisible(bar); addAndMakeVisible(status);
         status.setJustificationType(juce::Justification::centred);
-        dragBox.setJustificationType(juce::Justification::centred);
-        dragBox.setColour(juce::Label::outlineColourId, gold);
-        dragBox.onDrag = [this] {
-            auto f = proc.exported();
-            if (f.existsAsFile()) performExternalDragDropOfFiles({ f.getFullPathName() }, false, this); };
+        for (auto* d : { &dragMix, &dragStems }) {
+            addAndMakeVisible(*d); d->setJustificationType(juce::Justification::centred);
+            d->setColour(juce::Label::outlineColourId, gold);
+        }
+        dragMix.onDrag = [this] { auto f = proc.mixFile(); if (f.existsAsFile()) performExternalDragDropOfFiles({ f.getFullPathName() }, false, this); };
+        dragStems.onDrag = [this] { auto f = proc.stemPaths(); if (!f.isEmpty()) performExternalDragDropOfFiles(f, false, this); };
         setStatus(juce::String::fromUTF8("Carga una toma de voz sola, o suelta un WAV sobre una secci\xc3\xb3n."));
         setSize(700, 620); startTimerHz(15); timerCallback();
     }
@@ -411,8 +433,8 @@ public:
         auto a = getLocalBounds().reduced(18); a.removeFromTop(32);
         loadBtn.setBounds(a.removeFromTop(32)); status.setBounds(a.removeFromTop(26));
         auto row = a.removeFromTop(48);
-        const int widths[] = { 130, 130, 404 };
-        for (int i = 0; i < 3; ++i) { auto c = row.removeFromLeft(widths[i]).reduced(3, 0);
+        const int widths[] = { 110, 110, 254, 190 };
+        for (int i = 0; i < 4; ++i) { auto c = row.removeFromLeft(widths[i]).reduced(3, 0);
             comboLabels[i].setBounds(c.removeFromTop(20)); combos[i].setBounds(c.removeFromTop(26)); }
         a.removeFromTop(8);
         for (int s = 0; s < choir::NumSections; ++s) {
@@ -422,18 +444,19 @@ public:
             r.mute.setBounds(c.removeFromRight(52)); c.removeFromRight(6);
             r.clear.setBounds(c.removeFromRight(28)); c.removeFromRight(4);
             r.load.setBounds(c.removeFromRight(96)); c.removeFromRight(6);
-            r.level.setBounds(c.removeFromRight(180)); r.source.setBounds(c);
+            r.level.setBounds(c.removeFromRight(130)); c.removeFromRight(4);
+            r.play.setBounds(c.removeFromRight(62)); c.removeFromRight(4); r.source.setBounds(c);
         }
         a.removeFromTop(3); auto m = a.removeFromTop(30);
         midiBtn.setBounds(m.removeFromLeft(216)); m.removeFromLeft(8);
         recBtn.setBounds(m.removeFromLeft(216)); m.removeFromLeft(8); midiClearBtn.setBounds(m);
         a.removeFromTop(8); auto kr = a.removeFromTop(96);
-        for (int i = 0; i < 5; ++i) { auto c = kr.removeFromLeft(132);
+        for (int i = 0; i < kKnobs; ++i) { auto c = kr.removeFromLeft(664 / kKnobs);
             knobLabels[i].setBounds(c.removeFromTop(18)); knobs[i].setBounds(c); }
         a.removeFromTop(8); createBtn.setBounds(a.removeFromTop(38));
         a.removeFromTop(5); bar.setBounds(a.removeFromTop(14)); a.removeFromTop(6);
-        auto last = a.removeFromTop(34); playBtn.setBounds(last.removeFromLeft(190));
-        last.removeFromLeft(10); dragBox.setBounds(last);
+        auto last = a.removeFromTop(34); playBtn.setBounds(last.removeFromLeft(150));
+        last.removeFromLeft(8); dragMix.setBounds(last.removeFromLeft(249)); last.removeFromLeft(8); dragStems.setBounds(last);
     }
     bool isInterestedInFileDrag(const juce::StringArray& f) override
     { return f.size() == 1 && juce::File(f[0]).hasFileExtension("wav;aif;aiff;flac;mid;midi"); }
@@ -446,7 +469,7 @@ public:
     }
 
 private:
-    static constexpr int kMidi = 100;
+    static constexpr int kMidi = 100, kKnobs = 7;
     void setStatus(const juce::String& s) { status.setText(s, juce::dontSendNotification); }
     void load(int slot, const juce::File& f)
     {
@@ -466,7 +489,8 @@ private:
     }
     void timerCallback() override
     {
-        const bool busy = proc.busy(), ready = !busy && proc.exported().existsAsFile();
+        const bool busy = proc.busy(), ready = !busy && proc.mixFile().existsAsFile();
+        const int src = proc.playingSource();
         if (!busy && proc.recordState() == ChoirProcessor::Finished) setStatus(proc.finishRecording());
         const int rec = proc.recordState();
         barValue = busy ? proc.getProgress() : (ready ? 1.0 : 0.0);
@@ -474,28 +498,32 @@ private:
         for (auto* b : { &createBtn, &loadBtn, &midiBtn, &midiClearBtn }) b->setEnabled(canEdit);
         recBtn.setEnabled(!busy); playBtn.setEnabled(ready);
         recBtn.setButtonText(rec == ChoirProcessor::Armed ? "Esperando Play..." : rec == ChoirProcessor::Recording ? "Grabando (detener)" : "Grabar MIDI");
-        playBtn.setButtonText(proc.isPlaying() ? "Detener" : "Escuchar");
+        playBtn.setButtonText(src == 0 ? "Detener" : "Escuchar mezcla");
         for (int s = 0; s < choir::NumSections; ++s) {
+            rows[s].play.setEnabled(ready && proc.hasStem(s));
+            rows[s].play.setButtonText(src == s + 1 ? "Parar" : juce::String::fromUTF8("O\xc3\xadr"));
+            rows[s].name.setMouseCursor(ready && proc.hasStem(s) ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
             auto t = proc.takeName(s); const bool own = t.isNotEmpty();
             if (!own) t = proc.noteCount(s) > 0 ? "Notas MIDI" : "Desde la toma principal";
             else if (proc.noteCount(s) > 0) t += " + MIDI";
             rows[s].source.setText(t, juce::dontSendNotification);
             rows[s].clear.setEnabled(own && canEdit); rows[s].load.setEnabled(canEdit);
         }
-        dragBox.setText(ready ? "ARRASTRA ESTE CORO AL PLAYLIST" : juce::String::fromUTF8("Aqu\xc3\xad aparecer\xc3\xa1 tu coro"), juce::dontSendNotification);
+        dragMix.setText(ready ? "ARRASTRA LA MEZCLA" : "Mezcla", juce::dontSendNotification);
+        dragStems.setText(ready ? "ARRASTRA LAS PISTAS" : "Pistas separadas", juce::dontSendNotification);
         if (wasBusy && !busy) setStatus(proc.renderFailed() ? "No se pudo crear o guardar el coro."
-                                                           : "Listo. Guardado en Documentos/Coro Gospel");
+                                                           : juce::String::fromUTF8("Listo. Arrastra la mezcla, las pistas o el nombre de una secci\xc3\xb3n al Playlist."));
         wasBusy = busy;
     }
     ChoirProcessor& proc;
-    juce::ComboBox combos[3]; juce::Label comboLabels[3], knobLabels[5], status; juce::Slider knobs[5];
-    std::unique_ptr<APVTS::ComboBoxAttachment> comboAtt[3];
-    std::unique_ptr<APVTS::SliderAttachment> knobAtt[5];
+    juce::ComboBox combos[4]; juce::Label comboLabels[4], knobLabels[kKnobs], status; juce::Slider knobs[kKnobs];
+    std::unique_ptr<APVTS::ComboBoxAttachment> comboAtt[4];
+    std::unique_ptr<APVTS::SliderAttachment> knobAtt[kKnobs];
     Row rows[choir::NumSections]; juce::Rectangle<int> rowBounds[choir::NumSections];
-    juce::TextButton loadBtn { "Cargar toma principal" }, createBtn { "CREAR CORO" }, playBtn { "Escuchar" },
+    juce::TextButton loadBtn { "Cargar toma principal" }, createBtn { "CREAR CORO" }, playBtn { "Escuchar mezcla" },
                      midiBtn { "Cargar MIDI" }, recBtn { "Grabar MIDI" }, midiClearBtn { "Borrar notas" };
     double barValue = 0; bool wasBusy = false;
-    juce::ProgressBar bar; DragBox dragBox;
+    juce::ProgressBar bar; DragBox dragMix, dragStems;
     std::unique_ptr<juce::FileChooser> chooser;
 };
 

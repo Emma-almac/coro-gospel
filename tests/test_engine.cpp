@@ -67,7 +67,7 @@ int main() {
     for (int s = 0; s < NumSections; ++s) {
         SectionInput in[NumSections]; for (auto& q : in) q.level = 0; in[s].level = 1;
         const auto r = render(take, in, sr, dry());
-        const auto f = detectPitch(r.left, sr, hop);
+        const auto f = detectPitch(r.mix.left, sr, hop);
         const auto deg = melodyDegrees(detectPitch(take, sr, hop), 0, false);
         const double mm = medianMidi(detectPitch(take, sr, hop));
         bool ok = true;
@@ -84,17 +84,17 @@ int main() {
         SectionInput in[NumSections]; for (auto& q : in) q.level = 0;
         in[Alto].level = 1; in[Alto].notes = { {0.0, 0.58, 61}, {1.8, 2.4, 63} };
         const auto r = render(take, in, sr, dry());
-        const auto f = detectPitch(r.left, sr, hop);
+        const auto f = detectPitch(r.mix.left, sr, hop);
         const double a = med(f, 30, 100), b = med(f, 390, 460);
         printf("      MIDI: %.2f (61) y %.2f (63)\n", a, b);
         CHECK(std::abs(a - 61) < 0.35 && std::abs(b - 63) < 0.35, "respeta notas MIDI fuera de la escala");
-        CHECK(rms(r.left, 1.1, 1.35) < 0.02f * rms(r.left, 0.1, 0.5), "calla en un silencio escrito");
+        CHECK(rms(r.mix.left, 1.1, 1.35) < 0.02f * rms(r.mix.left, 0.1, 0.5), "calla en un silencio escrito");
     }
     // Toma propia: conserva su melodía aunque no haya toma principal
     {
         SectionInput in[NumSections]; in[Tenor].take = sing({57}, 1.0);
         const auto r = render({}, in, sr, dry());
-        const double got = med(detectPitch(r.left, sr, hop), 40, 160);
+        const double got = med(detectPitch(r.mix.left, sr, hop), 40, 160);
         CHECK(std::abs(got - 57) < 0.35, "toma propia suena como fue cantada");
     }
     {
@@ -110,11 +110,49 @@ int main() {
         const auto r = render(lng, in, sr, st);
         printf("      %.0f s de toma, 32 voces: %.1f s\n", double(lng.size())/sr, std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count());
         float peak = 0; bool fin = true;
-        for (size_t i = 0; i < r.left.size(); ++i) { fin &= std::isfinite(r.left[i]) && std::isfinite(r.right[i]); peak = std::max({peak, std::abs(r.left[i]), std::abs(r.right[i])}); }
+        for (size_t i = 0; i < r.mix.left.size(); ++i) { fin &= std::isfinite(r.mix.left[i]) && std::isfinite(r.mix.right[i]); peak = std::max({peak, std::abs(r.mix.left[i]), std::abs(r.mix.right[i])}); }
         CHECK(fin && peak > 0.1f && peak < 0.9f, "32 voces sin NaN ni saturacion");
-        CHECK(render({}, in, sr, st).left.empty(), "sin tomas no hace nada");
-        CHECK(!render(std::vector<float>(1000, 0.f), in, sr, st).left.empty(), "silencio corto no falla");
-        CHECK(render(take, in, sr, st, [](float) { return false; }).left.empty(), "se puede cancelar");
+        CHECK(render({}, in, sr, st).mix.left.empty(), "sin tomas no hace nada");
+        CHECK(!render(std::vector<float>(1000, 0.f), in, sr, st).mix.left.empty(), "silencio corto no falla");
+        CHECK(render(take, in, sr, st, [](float) { return false; }).mix.left.empty(), "se puede cancelar");
+    }
+    // Pistas separadas
+    {
+        SectionInput in[NumSections]; in[Tenor].level = 0;
+        Settings st; st.leadLevel = 0.4f; st.brightDb = 3; st.lowCutHz = 90;
+        for (int amb : { Close, Bright, Dark }) {
+            st.ambience = amb;
+            const auto r = render(take, in, sr, st);
+            float err = 0, peak = 0;
+            for (size_t i = 0; i < r.mix.left.size(); ++i) {
+                float sum = 0;
+                for (auto& t : r.stem) if (!t.left.empty()) { sum += t.left[i]; peak = std::max({peak, std::abs(t.left[i]), std::abs(t.right[i])}); }
+                err = std::max(err, std::abs(sum - r.mix.left[i]));
+            }
+            CHECK(err < 1e-4f && peak < 0.9f, "las pistas suman la mezcla y no saturan");
+            CHECK(r.stem[Tenor].left.empty() && !r.stem[Alto].left.empty() && !r.stem[NumSections].left.empty(), "seccion en mute no genera pista");
+        }
+    }
+    // Ambientes y ecualización: medidos con tonos puros
+    {
+        auto gainAt = [](double hz, auto&& process) {
+            Stereo t; t.left.resize(size_t(sr)); for (size_t i = 0; i < t.left.size(); ++i) t.left[i] = float(0.2*std::sin(2*kPi*hz*double(i)/sr));
+            t.right = t.left; const float a = rms(t.left, 0.5, 0.9); process(t); return 20*std::log10(rms(t.left, 0.5, 0.9)/a);
+        };
+        const double hi = gainAt(14000, [](Stereo& t) { filter(t, Biquad::highShelf(sr, 6000, 5)); });
+        const double md = gainAt(500, [](Stereo& t) { filter(t, Biquad::highShelf(sr, 6000, 5)); });
+        const double lo = gainAt(50, [](Stereo& t) { filter(t, Biquad::pass(sr, 200, true)); });
+        const double ok = gainAt(1000, [](Stereo& t) { filter(t, Biquad::pass(sr, 200, true)); });
+        printf("      brillo: %.1f dB a 14k, %.1f a 500 | corte: %.1f dB a 50, %.1f a 1k\n", hi, md, lo, ok);
+        CHECK(std::abs(hi - 5) < 0.6 && std::abs(md) < 0.3, "brillo sube solo agudos");
+        CHECK(lo < -20 && std::abs(ok) < 0.3, "corte quita solo graves");
+        auto tail = [](int amb, double a, double b) {
+            Stereo t; t.left.assign(size_t(sr*2.5), 0.f); t.left[0] = 1; t.right = t.left; applyRoom(t, sr, 1, amb); return 20*std::log10(rms(t.left, a, b) + 1e-12f); };
+        const double c = tail(Close, 0.6, 0.8), br = tail(Bright, 0.6, 0.8), dk = tail(Dark, 0.6, 0.8);
+        printf("      cola a 0.6 s: cercano %.0f, brillante %.0f, oscuro %.0f dB\n", c, br, dk);
+        CHECK(c < br - 10 && c < dk - 10, "cercano tiene la cola mas corta");
+        CHECK(tail(Dark, 2.2, 2.4) < -70, "la reverb se apaga");
+        CHECK(gainAt(12000, [](Stereo& t) { applyRoom(t, sr, 0, Dark); }) < -10, "oscuro tiene menos agudos");
     }
     printf("fallas: %d\n", fails);
     return fails;

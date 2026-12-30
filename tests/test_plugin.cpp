@@ -45,19 +45,26 @@ int main(int argc, char** argv)
     check(p.noteCount(0) == 1 && p.noteCount(1) == 1 && p.noteCount(2) == 0, "canales MIDI 1 y 2 = soprano y alto");
 
     check(p.createChoir(), "crea coro"); wait(p);
-    check(!p.renderFailed() && p.exported().existsAsFile() && p.exported().getSize() > 100000, "guarda el WAV");
-    p.togglePlay(); buf.clear(); for (int i = 0; i < 20; ++i) { buf.clear(); block({}); }
+    check(!p.renderFailed() && p.mixFile().getSize() > 100000 && p.stemPaths().size() == 4, "guarda la mezcla y 4 pistas");
+    for (auto& f : p.stemPaths()) printf("      %s\n", juce::File(f).getFileName().toRawUTF8());
+    p.togglePlay(2); for (int i = 0; i < 20; ++i) { buf.clear(); block({}); }
+    check(p.playingSource() == 2 && buf.getMagnitude(0, 512) > 0.0005f, "escucha una seccion sola");
+    p.togglePlay(2); buf.clear(); block({}); check(buf.getMagnitude(0, 512) == 0.f, "se detiene");
+    p.togglePlay(0); buf.clear(); for (int i = 0; i < 20; ++i) { buf.clear(); block({}); }
     check(buf.getMagnitude(0, 512) > 0.001f, "Escuchar produce audio");
     juce::MemoryBlock st; p.params.getParameter("volA")->setValueNotifyingHost(0.2f); p.getStateInformation(st);
     ChoirProcessor q; q.setStateInformation(st.getData(), int(st.getSize()));
     check(std::abs(q.params.getRawParameterValue("volA")->load() - 0.25f) < 0.01f, "el proyecto recuerda los controles");
-    p.exported().deleteFile();
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed(p.createEditor());
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
         auto img = ed->createComponentSnapshot(ed->getLocalBounds());
         juce::File out(argc > 1 ? juce::String(argv[1]) : dir.getChildFile("ui.png").getFullPathName()); out.deleteFile();
         juce::FileOutputStream o(out); juce::PNGImageFormat().writeImageToStream(img, o);
         check(img.isValid(), "la ventana se dibuja");
     }
+    p.params.getParameter("muteS")->setValueNotifyingHost(1.f); const auto first = p.mixFile(); p.createChoir(); wait(p);
+    check(!p.hasStem(0) && p.stemPaths().size() == 3 && p.mixFile() != first && first.existsAsFile(), "mute quita la pista y no pisa el coro anterior");
+    first.getParentDirectory().deleteRecursively(); p.mixFile().getParentDirectory().deleteRecursively();
     printf("fallas: %d\n", fails); return fails;
 }

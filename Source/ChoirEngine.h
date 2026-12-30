@@ -18,12 +18,17 @@ struct SectionInput {
     std::vector<Note> notes;    // melodía escrita (vacía = armonía automática)
     float level = 1.f;          // 0..1.25; 0 = sección apagada
 };
+enum { Close = 0, Bright, Dark };
+
 struct Settings {
     int   key = 0;              // 0=Do ... 11=Si
     bool  minorKey = false;
     bool  harmony = true;       // false = todos cantan la melodía, cada quien en su octava
     int   voices = 4;           // cantantes por sección, 1..8
     float humanize = 0.5f, width = 0.8f, room = 0.3f, leadLevel = 0.f;
+    int   ambience = Bright;    // carácter de la sala
+    float brightDb = 0.f;       // realce de agudos, 0..8 dB
+    float lowCutHz = 0.f;       // corte de graves; 20 o menos = apagado
     unsigned seed = 7;
 };
 // Rango cómodo de cada sección (MIDI) y tamaño relativo de su tracto vocal
@@ -35,6 +40,8 @@ inline Range sectionRange(int s)
     return r[s];
 }
 struct Stereo { std::vector<float> left, right; };
+// Mezcla y pistas (S, A, T, B y voz original). Las pistas suman exactamente la mezcla; vacía = no suena.
+struct Choir { Stereo mix, stem[NumSections + 1]; };
 
 // ---------- Tono (YIN). Devuelve Hz por salto; 0 = sin tono ----------
 inline std::vector<float> detectPitch(const std::vector<float>& x, double sr, int hop)
@@ -272,22 +279,52 @@ inline std::vector<float> renderVoice(const std::vector<float>& x, const std::ve
     return y;
 }
 
-// ---------- Sala (reverb tipo Schroeder/Freeverb) ----------
-inline void applyRoom(Stereo& s, double sr, float amount)
+// ---------- Filtros (biquads RBJ) ----------
+struct Biquad {
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    void run(std::vector<float>& x) const {
+        double z1 = 0, z2 = 0;
+        for (auto& v : x) { const double in = v, y = b0*in + z1; z1 = b1*in - a1*y + z2; z2 = b2*in - a2*y; v = float(y); }
+    }
+    static Biquad pass(double sr, double hz, bool high) {
+        const double w = 2*kPi*std::min(hz, sr*0.45)/sr, c = std::cos(w), al = std::sin(w)/std::sqrt(2.0), a0 = 1 + al;
+        Biquad q; const double k = high ? (1 + c) : (1 - c);
+        q.b0 = q.b2 = k/2/a0; q.b1 = (high ? -k : k)/a0; q.a1 = -2*c/a0; q.a2 = (1 - al)/a0; return q;
+    }
+    static Biquad highShelf(double sr, double hz, double db) {
+        const double A = std::pow(10, db/40), w = 2*kPi*hz/sr, c = std::cos(w), al = std::sin(w)/std::sqrt(2.0), r = 2*std::sqrt(A)*al;
+        const double a0 = (A+1) - (A-1)*c + r; Biquad q;
+        q.b0 = A*((A+1) + (A-1)*c + r)/a0; q.b1 = -2*A*((A-1) + (A+1)*c)/a0; q.b2 = A*((A+1) + (A-1)*c - r)/a0;
+        q.a1 = 2*((A-1) - (A+1)*c)/a0; q.a2 = ((A+1) - (A-1)*c - r)/a0; return q;
+    }
+};
+inline void filter(Stereo& s, const Biquad& q) { q.run(s.left); q.run(s.right); }
+
+// ---------- Ambiente: distancia y sala ----------
+struct RoomShape { float feedback, damping, wet, dryLoss; double preDelay, toneHz; };
+inline RoomShape roomShape(int ambience)
 {
+    if (ambience == Close) return { 0.72f, 0.35f, 1.3f, 0.15f, 0.003, 0 };      // sala corta, voz al frente
+    if (ambience == Dark)  return { 0.89f, 0.60f, 1.9f, 0.60f, 0.028, 5200 };   // lejos y con menos agudos
+    return { 0.85f, 0.15f, 1.5f, 0.35f, 0.014, 0 };                             // sala abierta y brillante
+}
+inline void applyRoom(Stereo& s, double sr, float amount, int ambience)
+{
+    const RoomShape shape = roomShape(ambience);
+    if (shape.toneHz > 0) filter(s, Biquad::pass(sr, shape.toneHz, false));
     if (amount <= 0) return;
     const int combs[8] = {1116,1188,1277,1356,1422,1491,1557,1617}, aps[4] = {556,441,341,225};
-    const size_t n = s.left.size();
-    std::vector<float> in(n);
-    for (size_t i = 0; i < n; ++i) in[i] = 0.015f * (s.left[i] + s.right[i]);
+    const size_t n = s.left.size(), pre = size_t(shape.preDelay * sr);
+    std::vector<float> in(n, 0.f);
+    for (size_t i = pre; i < n; ++i) in[i] = 0.015f * (s.left[i - pre] + s.right[i - pre]);
     for (int ch = 0; ch < 2; ++ch) {
         std::vector<float> wet(n, 0.f);
         for (int c : combs) {
             std::vector<float> buf(size_t((c + ch*23) * sr / 44100.0), 0.f);
             size_t p = 0; float lp = 0;
             for (size_t i = 0; i < n; ++i) {
-                const float o = buf[p]; lp = o * 0.7f + lp * 0.3f;
-                buf[p] = in[i] + lp * 0.86f; wet[i] += o; p = (p + 1) % buf.size();
+                const float o = buf[p]; lp = o * (1.f - shape.damping) + lp * shape.damping;
+                buf[p] = in[i] + lp * shape.feedback; wet[i] += o; p = (p + 1) % buf.size();
             }
         }
         for (int a : aps) {
@@ -299,8 +336,14 @@ inline void applyRoom(Stereo& s, double sr, float amount)
             }
         }
         auto& dst = ch == 0 ? s.left : s.right;
-        for (size_t i = 0; i < n; ++i) dst[i] = dst[i] * (1.f - 0.4f*amount) + wet[i] * amount * 1.6f;
+        for (size_t i = 0; i < n; ++i) dst[i] = dst[i] * (1.f - shape.dryLoss*amount) + wet[i] * amount * shape.wet;
     }
+}
+inline void finish(Stereo& s, double sr, const Settings& st)
+{
+    applyRoom(s, sr, st.room, st.ambience);
+    if (st.brightDb > 0.05f) filter(s, Biquad::highShelf(sr, 6000, st.brightDb));
+    if (st.lowCutHz > 20.5f) filter(s, Biquad::pass(sr, st.lowCutHz, true));
 }
 
 // ---------- Coro completo ----------
@@ -315,19 +358,24 @@ inline Analysis analyse(const std::vector<float>& x, double sr, int hop, const S
 }
 
 // "lead" es la toma principal; las secciones con toma propia cantan la suya tal como fue grabada.
-inline Stereo render(const std::vector<float>& lead, const SectionInput (&sections)[NumSections], double sr,
+inline Choir render(const std::vector<float>& lead, const SectionInput (&sections)[NumSections], double sr,
                      const Settings& st, std::function<bool(float)> progress = {})
 {
-    Stereo out;
+    Choir choirOut;
+    Stereo& mix = choirOut.mix;
     size_t longest = lead.size();
     bool any = !lead.empty();
     for (const auto& s : sections) { longest = std::max(longest, s.take.size()); any |= !s.take.empty(); }
-    if (!any || sr <= 0) return out;
+    if (!any || sr <= 0) return choirOut;
     const int hop = std::max(1, int(sr * 0.005));
     Analysis main;
     if (!lead.empty()) main = analyse(lead, sr, hop, st);
     const size_t len = longest + size_t(sr * (st.room > 0 ? 2.5 : 0.1));
-    out.left.assign(len, 0.f); out.right.assign(len, 0.f);
+    mix.left.assign(len, 0.f); mix.right.assign(len, 0.f);
+    auto addToMix = [&](Stereo& t) {
+        finish(t, sr, st);
+        for (size_t i = 0; i < len; ++i) { mix.left[i] += t.left[i]; mix.right[i] += t.right[i]; }
+    };
 
     std::mt19937 rng(st.seed);
     std::uniform_real_distribution<float> u(-1.f, 1.f);
@@ -339,6 +387,8 @@ inline Stereo render(const std::vector<float>& lead, const SectionInput (&sectio
         const bool own = !in.take.empty();
         const auto& x = own ? in.take : lead;
         if (x.empty() || in.level <= 0.001f) continue;
+        Stereo& out = choirOut.stem[s];
+        out.left.assign(len, 0.f); out.right.assign(len, 0.f);
         Analysis mine;
         if (own) mine = analyse(x, sr, hop, st);
         const Analysis& a = own ? mine : main;
@@ -353,7 +403,7 @@ inline Stereo render(const std::vector<float>& lead, const SectionInput (&sectio
             formantBase = sectionRange(s).tract / src;
         }
         for (int v = 0; v < voices; ++v) {
-            if (progress && !progress((float(s) + float(v) / float(voices)) / NumSections)) return Stereo{};
+            if (progress && !progress((float(s) + float(v) / float(voices)) / NumSections)) return Choir{};
             const float formant = formantBase * (1.f + 0.05f * u(rng));
             const float detune = u(rng) * (4.f + 13.f * st.humanize);
             const float delay = 0.002f + std::abs(u(rng)) * (0.006f + 0.032f * st.humanize);
@@ -372,16 +422,21 @@ inline Stereo render(const std::vector<float>& lead, const SectionInput (&sectio
                 out.left[i] += y[i] * gl * env; out.right[i] += y[i] * gr * env;
             }
         }
+        addToMix(out);
     }
-    for (size_t i = 0; i < lead.size(); ++i) {
-        out.left[i] += lead[i] * st.leadLevel * 0.7f;
-        out.right[i] += lead[i] * st.leadLevel * 0.7f;
+    if (!lead.empty() && st.leadLevel > 0.001f) {
+        Stereo& t = choirOut.stem[NumSections];
+        t.left.assign(len, 0.f);
+        for (size_t i = 0; i < lead.size(); ++i) t.left[i] = lead[i] * st.leadLevel * 0.7f;
+        t.right = t.left;
+        addToMix(t);
     }
-    applyRoom(out, sr, st.room);
+    // Un solo nivel para todo: ni la mezcla ni las pistas saturan, y las pistas siguen sumando la mezcla
     float peak = 0;
-    for (size_t i = 0; i < len; ++i) peak = std::max({peak, std::abs(out.left[i]), std::abs(out.right[i])});
-    if (peak > 1e-6f) { const float g = 0.89f / peak; for (size_t i = 0; i < len; ++i) { out.left[i]*=g; out.right[i]*=g; } }
+    auto each = [&](auto&& fn) { fn(mix); for (auto& t : choirOut.stem) fn(t); };
+    each([&](Stereo& t) { for (auto* c : { &t.left, &t.right }) for (float v : *c) peak = std::max(peak, std::abs(v)); });
+    if (peak > 1e-6f) each([g = 0.89f / peak](Stereo& t) { for (auto* c : { &t.left, &t.right }) for (float& v : *c) v *= g; });
     if (progress) progress(1.f);
-    return out;
+    return choirOut;
 }
 } // namespace choir

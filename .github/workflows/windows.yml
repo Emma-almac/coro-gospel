@@ -1,5 +1,8 @@
 name: Compilar VST3 e instalador para Windows
 on: [push, workflow_dispatch]
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   windows:
     runs-on: windows-latest
@@ -14,7 +17,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: CoroGospel-Setup
-          path: installer/Output/CoroGospel-Setup-0.3.0.exe
+          path: installer/Output/CoroGospel-Setup-0.4.0.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
