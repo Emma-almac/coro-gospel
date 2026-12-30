@@ -1,48 +1,51 @@
-# Coro Gospel (VST3) - version 0.1
+# Coro Gospel (VST3) - version 0.3
 
-Crea un coro a partir de UNA toma de voz sola. No usa IA ni necesita internet al usarlo.
+Crea un coro de soprano, alto, tenor y baritono a partir de una toma de voz sola.
+No usa IA ni necesita internet al usarlo.
 
-## Compilar en Windows
-1. Instala Visual Studio Community con "Desarrollo para el escritorio con C++"
-   (revisa que tu caso cumpla su licencia gratuita).
-2. Instala Git y CMake (agrega CMake al PATH).
-3. Descomprime esta carpeta, abre una terminal dentro y ejecuta:
+## Instalar (Windows)
+Ejecuta `CoroGospel-Setup-0.3.0.exe` con FL Studio cerrado. Reemplaza la version anterior.
+Windows puede mostrar SmartScreen porque el instalador no esta firmado.
+Luego en FL: Options > Manage plugins > Find installed plugins.
 
-       cmake -B build -A x64
-       cmake --build build --config Release
+## Uso basico
+1. Agrega "Coro Gospel" como efecto en un canal del Mixer.
+2. Carga la toma principal: una sola voz, seca, sin pista ni armonias.
+3. Elige tonalidad y modo de la cancion.
+4. Ajusta volumen o mute de cada seccion y pulsa CREAR CORO.
+5. Escucha, o arrastra el resultado al Playlist, en el mismo punto donde empieza la toma.
+   El WAV queda en Documentos\Coro Gospel.
+Si cambias un control, vuelve a pulsar CREAR CORO.
 
-   La primera vez descarga JUCE y tarda varios minutos.
-4. Copia la carpeta `build\CoroGospel_artefacts\Release\VST3\Coro Gospel.vst3`
-   en `C:\Program Files\Common Files\VST3\`.
+## Una toma real por seccion (lo que mas realismo da)
+Pulsa "Cargar toma" en la seccion, o suelta el WAV sobre su fila. Esa seccion canta la toma
+tal como fue grabada, multiplicada. Todas las tomas deben empezar en el mismo punto.
+Graba solo a personas que autoricen el uso de su voz.
 
-Alternativa sin instalar herramientas: sube el contenido de la carpeta (incluida `.github`)
-a un repositorio de GitHub. La receta `.github/workflows/windows.yml` intenta compilar
-el VST3 (pestana Actions, descargar artefacto). Aun no se ha ejecutado.
-Revisa los limites gratuitos de Actions de tu cuenta.
+## Escribir las notas de cada voz
+**Archivo .mid (camino mas simple):** "Cargar MIDI" o sueltalo sobre la ventana.
+- Varias pistas con notas: la 1 es soprano, la 2 alto, la 3 tenor y la 4 baritono.
+- Una sola pista con canales 1 a 4: S, A, T, B.
+- Una sola pista y un canal: en cada acorde, la nota mas aguda va a soprano y baja en orden.
+El segundo 0 del MIDI es el inicio de la toma.
 
-## Usar en FL Studio
-1. Options > Manage plugins > Find installed plugins.
-2. En un canal del Mixer, agrega "Coro Gospel" como efecto.
-3. Carga o suelta una toma WAV (voz sola y seca, sin pista).
-4. Elige la tonalidad y el modo de la cancion, y pulsa CREAR CORO.
-5. Pulsa Escuchar, o arrastra el recuadro al Playlist. El WAV queda en Documentos\Coro Gospel.
-   Pon el coro en el mismo punto donde empieza tu toma.
+**Grabar desde FL:** agrega un canal "MIDI Out", ponle el mismo Port que el "Input port" del plugin
+(engranaje de la ventana del plugin), pulsa "Grabar MIDI" y dale Play desde donde empieza la toma.
+Al parar, las notas quedan asignadas.
 
-## Limites de esta version
-- Suena a voces dobladas y armonizadas; no son cantantes distintos.
-- Las armonias siguen una sola escala mayor o menor natural; no hace acordes de paso
-  ni acordes prestados.
-- La toma cargada no se guarda dentro del proyecto de FL; el WAV creado queda en disco.
+Un hueco escrito de mas de 0,35 s es silencio en esa seccion. Una seccion sin notas usa la armonia
+automatica. "Borrar notas" vuelve todo a automatico.
+
+## Limites
+- Con una sola toma, los timbres se derivan de esa voz: no son cantantes distintos.
+- La armonia automatica usa acordes basicos de una tonalidad; para acordes de paso, escribe el MIDI.
+- Las tomas y notas no se guardan dentro del proyecto de FL; los controles y el WAV si.
 - Maximo 5 minutos por toma.
-- JUCE tiene su propia licencia (revisala antes de vender o distribuir el plugin).
+- JUCE tiene su propia licencia: revisala antes de vender o distribuir.
 
-## Pruebas del motor
-    g++ -std=c++17 -O3 tests/test_engine.cpp -o prueba
-    ./prueba
-
-## Instalador (Setup.exe)
-Al subir el proyecto a GitHub, la receta `.github/workflows/windows.yml` compila el plugin y,
-con Inno Setup (`installer/CoroGospelSetup.iss`), genera `CoroGospel-Setup-0.1.0.exe`.
-Se descarga en la pestana Actions > ultima ejecucion > Artifacts > CoroGospel-Setup.
-Instala el plugin en `C:\Program Files\Common Files\VST3`. Todavia no se ha ejecutado ni probado.
-Windows puede mostrar el aviso "SmartScreen" porque el instalador no esta firmado.
+## Compilar y probar
+    cmake -B build -A x64
+    cmake --build build --config Release
+    g++ -std=c++17 -O3 tests/test_engine.cpp -o prueba && ./prueba
+Prueba del plugin completo: agrega `-DCORO_TESTS=ON` y ejecuta CoroTest.
+GitHub Actions compila el plugin y el instalador en cada cambio.

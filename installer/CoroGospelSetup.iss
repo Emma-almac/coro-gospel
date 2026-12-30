@@ -2,7 +2,7 @@
 [Setup]
 AppId={{010B7D88-9090-45A2-AD04-BDA1C27DC8EB}
 AppName=Coro Gospel
-AppVersion=0.1.0
+AppVersion=0.3.0
 AppPublisher=Emmanuel Almarales
 DefaultDirName={commoncf64}\VST3
 DisableDirPage=yes
@@ -13,7 +13,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=Output
-OutputBaseFilename=CoroGospel-Setup-0.1.0
+OutputBaseFilename=CoroGospel-Setup-0.3.0
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

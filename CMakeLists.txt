@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(CoroGospel VERSION 0.1.0 LANGUAGES C CXX)
+project(CoroGospel VERSION 0.3.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 include(FetchContent)
@@ -10,9 +10,18 @@ juce_add_plugin(CoroGospel
     PLUGIN_MANUFACTURER_CODE Emal
     PLUGIN_CODE Cgsp
     FORMATS VST3
+    NEEDS_MIDI_INPUT TRUE
     PRODUCT_NAME "Coro Gospel"
     VST3_CATEGORIES Fx Vocals)
 target_sources(CoroGospel PRIVATE Source/Plugin.cpp)
 target_compile_definitions(CoroGospel PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(CoroGospel PRIVATE juce::juce_audio_utils
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+option(CORO_TESTS "Compilar la prueba del plugin completo" OFF)
+if(CORO_TESTS)
+    juce_add_console_app(CoroTest)
+    target_sources(CoroTest PRIVATE tests/test_plugin.cpp)
+    target_compile_definitions(CoroTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(CoroTest PRIVATE juce::juce_audio_utils juce::juce_recommended_config_flags)
+endif()
